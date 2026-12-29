@@ -24,7 +24,7 @@ License:
 # vim:set et ts=8 sw=4:
 #
 
-__version__ = '0.0.3'
+__version__ = '0.0.4'
 __author__ = 'Hans-Peter Jansen <hans-peter.jansen@suse.com>'
 __license__ = 'GNU GPL v2 - see http://www.gnu.org/licenses/gpl2.txt for details'
 __homepage__ = 'https://github.com/frispete/vpndnshelper'
