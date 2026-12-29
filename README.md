@@ -96,9 +96,23 @@ changes.
 Another option to get noticed from VPN state changes is `dbus`, but this would
 make us depending harder on `NetworkManager` and comes with its own can of worms.
 
-For now, we rely on being started with a teared down VPN tunnel in order to
-collect the local nameserver. If you need to restart `vpndnshelper` during
-operation, tear down the VPN tunnel first. `vpndnshelper` will reset the VPN
-DNS server on restart, but will not be able to catch up with current state with
-an open VPN tunnel.
+On startup, `vpndnshelper` reconciles the state of the `dnsmasq` config with the
+forwarders: `/etc/dnsmasq.d/vpndnshelper.conf` survives a crash or power loss,
+while `/run/dnsmasq-forwarders.conf` doesn't. If VPN nameserver are enabled in
+the config, but absent from the forwarders, the VPN is down, the config is
+stale, and gets reset (dnsmasq is restarted). If they are still listed, the VPN
+is up, and the helper picks up the current state without touching the config.
+This makes it safe to restart `vpndnshelper` (or let systemd do it via
+`Restart=on-failure`) at any time.
 
+The local nameserver are the ones in the forwarders at startup (without the
+active VPN nameserver). Nameserver, that show up later, are considered VPN
+nameserver. If the DHCP supplied local nameserver change during operation,
+restart `vpndnshelper` (with the VPN torn down) to learn the new set.
+
+Only the lines between the `# VPN DNS server` and `# VPN DNS revres` tags are
+touched. Other lines, including further `server=/domain/ip` lines, stay as is.
+The config file is replaced atomically, the previous version is kept as
+`vpndnshelper.conf~`.
+
+Run the tests with `python3 -m pytest tests`.
