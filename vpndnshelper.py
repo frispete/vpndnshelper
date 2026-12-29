@@ -32,7 +32,9 @@ __homepage__ = 'https://github.com/frispete/vpndnshelper'
 import os
 import re
 import sys
+import stat
 import time
+import shutil
 import getopt
 import signal
 import logging
@@ -66,7 +68,7 @@ class gpar:
     vpn_ns_start_tag = '# VPN DNS server'
     vpn_ns_end_tag = '# VPN DNS revres'
 
-    ns_pattern = re.compile('''
+    ns_pattern = re.compile(r'''
         ^                   # anchor at start
         nameserver          # nameserver entry
         \s+                 # space(s)
@@ -74,7 +76,7 @@ class gpar:
         $                   # anchor at end
     ''', re.VERBOSE)
 
-    vpn_ns_pattern = re.compile('''
+    vpn_ns_pattern = re.compile(r'''
         ^                   # anchor at start
         (?P<enable>[#]?)    # optional #
         (?P<tag>server=)    # server entry
@@ -84,6 +86,7 @@ class gpar:
     ''', re.VERBOSE)
 
     local_server = set()
+    vpn = False
 
 
 log = logging.getLogger(gpar.appname)
@@ -151,82 +154,161 @@ def get_ns(fname):
     return ns
 
 
+def read_conf(fname):
+    """Return the lines of the dnsmasq config file without line breaks"""
+    with open(fname) as fd:
+        return [rstrip(line) for line in fd]
+
+
+def vpn_section(lines):
+    """Return (start, end) of the lines between the VPN DNS tags (end exclusive)
+
+    Without the end tag, the section extends to the end of the file."""
+    start = end = None
+    for idx, line in enumerate(lines):
+        if start is None:
+            if line.startswith(gpar.vpn_ns_start_tag):
+                start = idx + 1
+        elif line.startswith(gpar.vpn_ns_end_tag):
+            end = idx
+            break
+    if start is None:
+        return None
+    return start, len(lines) if end is None else end
+
+
+def enabled_vpn_ns(fname = None):
+    """Return the set of VPN nameserver, that are enabled in the dnsmasq config file"""
+    lines = read_conf(fname or gpar.vpndnsconf)
+    section = vpn_section(lines)
+    ns = set()
+    if section:
+        for line in lines[slice(*section)]:
+            m = gpar.vpn_ns_pattern.match(line)
+            if m and not m['enable']:
+                try:
+                    ns.add(ipaddress.ip_address(m['ip']))
+                except ValueError:
+                    log.error('{} is not a valid ip-address'.format(m['ip']))
+    return ns
+
+
+def render_vpn_ns(lines, enable, nameserver):
+    """Return lines with the VPN nameserver entries enabled or disabled
+
+    Only the lines between the VPN DNS tags are considered. If enabling, the
+    first server= line is used as template for all entries, the other server=
+    lines of the section are replaced. If disabling, the server= lines are
+    commented out. Everything else stays untouched."""
+    section = vpn_section(lines)
+    if not section:
+        log.error('no "{}" section found'.format(gpar.vpn_ns_start_tag))
+        return lines
+    start, end = section
+    body = []
+    done = False
+    for line in lines[start:end]:
+        m = gpar.vpn_ns_pattern.match(line)
+        if not m:
+            body.append(line)
+        elif enable:
+            if not done:
+                # we process all enabled ns at once here
+                fdict = m.groupdict()
+                for ns in sorted(nameserver):
+                    fdict['ip'] = str(ns)
+                    body.append('{tag}{names}{ip}'.format(**fdict))
+                done = True
+            # else: suppress further matches
+        else:
+            fdict = m.groupdict()
+            fdict['enable'] = '#'
+            body.append('{enable}{tag}{names}{ip}'.format(**fdict))
+    if enable and not done:
+        log.error('no server= template line in the VPN DNS section')
+        return lines
+    return lines[:start] + body + lines[end:]
+
+
+def write_conf(fname, lines):
+    """Replace fname atomically, keep mode and owner, and keep the old version as fname~"""
+    st = os.stat(fname)
+    dirname, basename = os.path.split(fname)
+    tmp = os.path.join(dirname, '.' + basename + '.tmp')
+    with open(tmp, 'w') as fd:
+        fd.write('\n'.join(lines) + '\n')
+        fd.flush()
+        os.fsync(fd.fileno())
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except PermissionError:
+        pass
+    shutil.copy2(fname, fname + '~')
+    os.replace(tmp, fname)
+
+
 def update_vpn_ns(enable, nameserver = set()):
-    """Update nameserver entries in dnsmasq config file and restart dnsmasq"""
+    """Update nameserver entries in dnsmasq config file and restart dnsmasq
+
+    Returns True, if the file was changed. Nothing is written and dnsmasq isn't
+    restarted, if the file is already in the requested state."""
     if enable and not nameserver:
         log.error('cannot enable without any nameserver')
-        return
+        return False
     fname = gpar.vpndnsconf
+    lines = read_conf(fname)
+    new = render_vpn_ns(lines, enable, nameserver)
+    if new == lines:
+        log.debug('{} is up to date'.format(fname))
+        return False
     if enable:
         log.info('enable vpn nameserver {} in {}'.format(sstrlist(nameserver), fname))
     else:
         log.info('disable vpn nameserver in {}'.format(fname))
-    vpn_ns = False
-    vpn_ns_done = False
-    vpn_ns_match = None
-    lines = []
-    with open(fname) as fd:
-        for line in fd:
-            line = rstrip(line)
-            if vpn_ns:
-                if enable and not vpn_ns_done:
-                    # we process all enabled ns at once here
-                    if not vpn_ns_match:
-                        # use the first matching ns pattern as template
-                        vpn_ns_match = gpar.vpn_ns_pattern.match(line)
-                    if vpn_ns_match:
-                        fdict = vpn_ns_match.groupdict()
-                        for ns in sorted(nameserver):
-                            fdict['ip'] = str(ns)
-                            lines.append('{tag}{names}{ip}'.format(**fdict))
-                        vpn_ns_done = True
-                        continue
-                else:
-                    # handle disabling / suppress further enabled entries
-                    m = gpar.vpn_ns_pattern.match(line)
-                    if m:
-                        if not enable:
-                            # disable: we let pass matching entries (but disabled)
-                            fdict = m.groupdict()
-                            fdict['enable'] = '#'
-                            lines.append('{enable}{tag}{names}{ip}'.format(**fdict))
-                        # else
-                            # enable: suppress further matches
-                        continue
+    log.info('replace {}'.format(fname))
+    write_conf(fname, new)
+    # restart dnsmasq service
+    log.info('execute "{}"'.format(gpar.dnsservice))
+    subprocess.call(gpar.dnsservice.split())
+    return True
 
-            elif line.startswith(gpar.vpn_ns_start_tag):
-                vpn_ns = True
-                vpn_ns_match = None
-            elif line.startswith(gpar.vpn_ns_end_tag):
-                vpn_ns = False
-                vpn_ns_match = None
-            lines.append(line)
 
-    if lines:
-        # rewrite dnsmasq config file
-        log.info('replace {}'.format(fname))
-        os.rename(fname, fname + '~')
-        open(fname, 'w').write('\n'.join(lines) + '\n')
-        # restart dnsmasq service
-        log.info('execute "{}"'.format(gpar.dnsservice))
-        subprocess.call(gpar.dnsservice.split())
+def reconcile():
+    """Determine the VPN state at startup from the dnsmasq config and the forwarders
+
+    The config file survives a crash or power loss, while /run is gone: if VPN
+    nameserver are enabled, but the forwarders don't list them, the VPN is down,
+    and the config is stale. If they are still listed (we were restarted with the
+    VPN up), the VPN nameserver must not be mistaken as local ones.
+
+    Returns (vpn active, set of local nameserver)."""
+    forwarders = get_ns(gpar.forwarders)
+    enabled = enabled_vpn_ns()
+    if enabled:
+        if enabled <= forwarders:
+            log.info('vpn nameserver {} still active'.format(sstrlist(enabled)))
+            return True, forwarders - enabled
+        log.warning('stale vpn nameserver {} found in {}, but not in {}: reset'.format(
+            sstrlist(enabled), gpar.vpndnsconf, gpar.forwarders))
+        update_vpn_ns(False)
+    return False, forwarders
 
 
 class ForwardHandler(pyinotify.ProcessEvent):
     """Process specific pyinotify events, kick vpn ns updates, and restart dnsmasq"""
     def my_init(self, par):
         self.forwarders = par.forwarders
-        self.forwarders_ts = os.path.getmtime(self.forwarders)
+        self.forwarders_ts = getattr(par, 'forwarders_ts', None) or os.path.getmtime(self.forwarders)
         log.debug('forwarders ts: {}'.format(ts2time(self.forwarders_ts)))
         self.local_server = par.local_server
-        self.vpn = False
+        self.vpn = par.vpn
 
     def check_forwarders(self):
         if self.forwarders_ts != os.path.getmtime(self.forwarders):
-            ns = get_ns(self.forwarders)
-            if ns != self.local_server:
-                # nameserver were added, remove local ns
-                ns -= self.local_server
+            # everything beyond the local nameserver belongs to the VPN
+            ns = get_ns(self.forwarders) - self.local_server
+            if ns:
                 log.debug('new nameserver found: {}'.format(sstrlist(ns)))
                 update_vpn_ns(True, ns)
                 self.vpn = True
@@ -256,13 +338,17 @@ class ForwardHandler(pyinotify.ProcessEvent):
 def run():
     """Watch /run for close events"""
     log.info('started with pid {pid} in {appdir}'.format(**gpar.__dict__))
-    # assume VPN is NOT active (TODO: check openconnect/openvpn process, hard!)
-    gpar.local_server = get_ns(gpar.forwarders)
+    # remember the state of the forwarders first, changes during startup are caught below
+    gpar.forwarders_ts = os.path.getmtime(gpar.forwarders)
+    # the VPN state is derived from the dnsmasq config and the forwarders,
+    # a stale config left behind by a crash is reset here
+    gpar.vpn, gpar.local_server = reconcile()
     wm = pyinotify.WatchManager()
     mask = pyinotify.IN_CLOSE_WRITE | pyinotify.IN_CLOSE_NOWRITE
     handler = ForwardHandler(par = gpar)
     notifier = pyinotify.Notifier(wm, handler)
     wm.add_watch(os.path.dirname(gpar.forwarders), mask)
+    handler.check_forwarders()
     notifier.loop()
 
 
