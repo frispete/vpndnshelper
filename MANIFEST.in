@@ -1,4 +1,4 @@
 include *.md *.txt LICENSE CHANGES
 global-include *.py
 exclude .gitignore
-
+recursive-include examples *

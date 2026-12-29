@@ -12,6 +12,7 @@ Defaults (supply deviating values via environment):
 FORWARDERS: {forwarders}
 VPNDNSCONF: {vpndnsconf}
 DNSSERVICE: {dnsservice}
+HOOKDIR:    {hookdir}
 
 Copyright:
 (c)2021 by {author}
@@ -64,6 +65,7 @@ class gpar:
     forwarders = os.environ.get('FORWARDERS', '/run/dnsmasq-forwarders.conf')
     vpndnsconf = os.environ.get('VPNDNSCONF', '/etc/dnsmasq.d/vpndnshelper.conf')
     dnsservice = os.environ.get('DNSSERVICE', 'systemctl restart dnsmasq.service')
+    hookdir = os.environ.get('HOOKDIR', '/etc/vpndnshelper.d')
     # internal
     vpn_ns_start_tag = '# VPN DNS server'
     vpn_ns_end_tag = '# VPN DNS revres'
@@ -86,7 +88,10 @@ class gpar:
     ''', re.VERBOSE)
 
     local_server = set()
-    vpn = False
+    vpn_ns = set()
+    # hooks
+    hooktimeout = 30
+    hookignore = ('~', '.orig', '.bak', '.swp', '.rpmsave', '.rpmnew', '.rpmorig')
 
 
 log = logging.getLogger(gpar.appname)
@@ -274,6 +279,70 @@ def update_vpn_ns(enable, nameserver = set()):
     return True
 
 
+def run_hooks(state, vpn_ns, local_server):
+    """Run the hooks in HOOKDIR/<state>.d, state is 'up' or 'down'
+
+    Executable files are run in sorted order (like run-parts) with the
+    environment variables VPN_STATE, VPN_NAMESERVER and LOCAL_NAMESERVER. A
+    hook must be owned by the user running us and not be writable by others.
+    Hooks are expected to be idempotent: they are also run on startup, if the
+    VPN is up (up) or a stale config was reset (down), and again if the VPN
+    nameserver change. Errors and timeouts are logged, but never fatal. Hooks
+    run in their own process group, which is killed after a timeout."""
+    hookdir = os.path.join(gpar.hookdir, state + '.d')
+    try:
+        names = sorted(os.listdir(hookdir))
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        log.error('cannot read {}: {}'.format(hookdir, e))
+        return
+    env = dict(os.environ)
+    env.update(
+        VPN_STATE = state,
+        VPN_NAMESERVER = ' '.join(sorted(map(str, vpn_ns))),
+        LOCAL_NAMESERVER = ' '.join(sorted(map(str, local_server))),
+    )
+    for name in names:
+        path = os.path.join(hookdir, name)
+        if name.startswith('.') or name.endswith(gpar.hookignore):
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or not os.access(path, os.X_OK):
+            log.debug('skip {}: not an executable file'.format(path))
+            continue
+        if st.st_uid != os.geteuid() or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            log.warning('skip {}: must be owned by uid {} and not be writable by others'.format(
+                path, os.geteuid()))
+            continue
+        log.info('run hook {}'.format(path))
+        try:
+            proc = subprocess.Popen([path], env = env, stdin = subprocess.DEVNULL,
+                stdout = subprocess.PIPE, stderr = subprocess.STDOUT,
+                universal_newlines = True, start_new_session = True)
+        except OSError as e:
+            log.error('cannot run {}: {}'.format(path, e))
+            continue
+        try:
+            output, _ = proc.communicate(timeout = gpar.hooktimeout)
+        except subprocess.TimeoutExpired:
+            # kill the whole process group, children would keep the pipe open
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            output, _ = proc.communicate()
+            log.error('{} timed out after {} seconds'.format(path, gpar.hooktimeout))
+        else:
+            if proc.returncode:
+                log.warning('{} returned {}'.format(path, proc.returncode))
+        for line in output.splitlines():
+            log.info('{}: {}'.format(name, line))
+
+
 def reconcile():
     """Determine the VPN state at startup from the dnsmasq config and the forwarders
 
@@ -282,17 +351,31 @@ def reconcile():
     and the config is stale. If they are still listed (we were restarted with the
     VPN up), the VPN nameserver must not be mistaken as local ones.
 
-    Returns (vpn active, set of local nameserver)."""
+    Returns (set of active VPN nameserver, set of local nameserver, stale),
+    stale is True, if a stale config was reset."""
     forwarders = get_ns(gpar.forwarders)
     enabled = enabled_vpn_ns()
     if enabled:
         if enabled <= forwarders:
             log.info('vpn nameserver {} still active'.format(sstrlist(enabled)))
-            return True, forwarders - enabled
+            return enabled, forwarders - enabled, False
         log.warning('stale vpn nameserver {} found in {}, but not in {}: reset'.format(
             sstrlist(enabled), gpar.vpndnsconf, gpar.forwarders))
         update_vpn_ns(False)
-    return False, forwarders
+        return set(), forwarders, True
+    return set(), forwarders, False
+
+
+def startup():
+    """Determine the initial state, and run the hooks, that match it
+
+    Returns (set of active VPN nameserver, set of local nameserver)."""
+    vpn_ns, local_server, stale = reconcile()
+    if vpn_ns:
+        run_hooks('up', vpn_ns, local_server)
+    elif stale:
+        run_hooks('down', set(), local_server)
+    return vpn_ns, local_server
 
 
 class ForwardHandler(pyinotify.ProcessEvent):
@@ -302,7 +385,8 @@ class ForwardHandler(pyinotify.ProcessEvent):
         self.forwarders_ts = getattr(par, 'forwarders_ts', None) or os.path.getmtime(self.forwarders)
         log.debug('forwarders ts: {}'.format(ts2time(self.forwarders_ts)))
         self.local_server = par.local_server
-        self.vpn = par.vpn
+        self.vpn_ns = set(par.vpn_ns)
+        self.vpn = bool(self.vpn_ns)
 
     def check_forwarders(self):
         if self.forwarders_ts != os.path.getmtime(self.forwarders):
@@ -311,11 +395,16 @@ class ForwardHandler(pyinotify.ProcessEvent):
             if ns:
                 log.debug('new nameserver found: {}'.format(sstrlist(ns)))
                 update_vpn_ns(True, ns)
-                self.vpn = True
+                if ns != self.vpn_ns:
+                    self.vpn_ns = ns
+                    self.vpn = True
+                    run_hooks('up', ns, self.local_server)
             elif self.vpn:
                 log.debug('vpn nameserver disappeared')
                 update_vpn_ns(False)
+                self.vpn_ns = set()
                 self.vpn = False
+                run_hooks('down', set(), self.local_server)
             self.forwarders_ts = os.path.getmtime(self.forwarders)
             log.debug('forwarders ts: {}'.format(ts2time(self.forwarders_ts)))
 
@@ -342,7 +431,7 @@ def run():
     gpar.forwarders_ts = os.path.getmtime(gpar.forwarders)
     # the VPN state is derived from the dnsmasq config and the forwarders,
     # a stale config left behind by a crash is reset here
-    gpar.vpn, gpar.local_server = reconcile()
+    gpar.vpn_ns, gpar.local_server = startup()
     wm = pyinotify.WatchManager()
     mask = pyinotify.IN_CLOSE_WRITE | pyinotify.IN_CLOSE_NOWRITE
     handler = ForwardHandler(par = gpar)

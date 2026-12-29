@@ -152,8 +152,8 @@ def test_startup_after_crash_resets_stale_vpn_config(env):
     vdh.update_vpn_ns(True, ips('10.144.53.53', '10.144.53.54'))
     env.restarts.clear()
     env.set_fwd(FWD_LOCAL)                       # after reboot: local servers only
-    vpn, local = vdh.reconcile()
-    assert vpn is False
+    vpn_ns, local, stale = vdh.reconcile()
+    assert (vpn_ns, stale) == (set(), True)
     assert local == ips('172.16.23.254', '172.16.23.10')
     assert vdh.enabled_vpn_ns() == set()
     assert '#server=/suse.de/suse.com/10.144.53.53' in env.text()
@@ -161,8 +161,8 @@ def test_startup_after_crash_resets_stale_vpn_config(env):
 
 
 def test_startup_with_clean_config_changes_nothing(env):
-    vpn, local = vdh.reconcile()
-    assert (vpn, local) == (False, ips('172.16.23.254', '172.16.23.10'))
+    vpn_ns, local, stale = vdh.reconcile()
+    assert (vpn_ns, local, stale) == (set(), ips('172.16.23.254', '172.16.23.10'), False)
     assert env.text() == CONF
     assert env.restarts == []
 
@@ -171,8 +171,8 @@ def test_restart_of_helper_with_vpn_up_keeps_config_and_learns_local_servers(env
     vdh.update_vpn_ns(True, ips('10.144.53.53', '10.144.53.54'))
     env.restarts.clear()
     env.set_fwd(FWD_VPN)
-    vpn, local = vdh.reconcile()
-    assert vpn is True
+    vpn_ns, local, stale = vdh.reconcile()
+    assert (vpn_ns, stale) == (ips('10.144.53.53', '10.144.53.54'), False)
     assert local == ips('172.16.23.254', '172.16.23.10')   # VPN servers not mistaken as local
     assert vdh.enabled_vpn_ns() == ips('10.144.53.53', '10.144.53.54')
     assert env.restarts == []
@@ -181,17 +181,15 @@ def test_restart_of_helper_with_vpn_up_keeps_config_and_learns_local_servers(env
 def test_startup_with_changed_vpn_servers_is_treated_as_stale(env):
     vdh.update_vpn_ns(True, ips('10.144.53.53'))
     env.set_fwd(FWD_LOCAL + 'nameserver 10.200.0.1\n')
-    vpn, local = vdh.reconcile()
-    assert vpn is False
+    vpn_ns, local, stale = vdh.reconcile()
+    assert (vpn_ns, stale) == (set(), True)
     assert vdh.enabled_vpn_ns() == set()
 
 
 # -- running state machine ---------------------------------------------------
 
 def handler(env):
-    vpn, local = vdh.reconcile()
-    vdh.gpar.local_server = local
-    vdh.gpar.vpn = vpn
+    vdh.gpar.vpn_ns, vdh.gpar.local_server = vdh.startup()
     return vdh.ForwardHandler(par=vdh.gpar)
 
 
@@ -245,3 +243,129 @@ def test_cleanup_on_exit_does_not_restart_dnsmasq_when_nothing_to_do(env):
     vdh.cleanup()
     assert vdh.enabled_vpn_ns() == set()
     assert env.restarts == [['restart-dnsmasq']]
+
+
+# -- hooks --------------------------------------------------------------------
+
+@pytest.fixture
+def hooks(env, tmp_path, monkeypatch):
+    """Hook dirs, hooks append "<state> <name> <VPN_NAMESERVER> | <LOCAL_NAMESERVER>" to hooks.log"""
+    class Hooks:
+        pass
+    h = Hooks()
+    h.dir = tmp_path / 'hooks'
+    h.log = tmp_path / 'hooks.log'
+    for state in ('up', 'down'):
+        (h.dir / (state + '.d')).mkdir(parents=True)
+    monkeypatch.setattr(vdh.gpar, 'hookdir', str(h.dir))
+
+    def add(state, name, body = None, mode = 0o755):
+        body = body if body is not None else (
+            'echo "$VPN_STATE %s $VPN_NAMESERVER | $LOCAL_NAMESERVER" >> %s' % (name, h.log))
+        f = h.dir / (state + '.d') / name
+        f.write_text('#!/bin/sh\n' + body + '\n')
+        os.chmod(f, mode)
+        return f
+    h.add = add
+    h.lines = lambda: h.log.read_text().splitlines() if h.log.exists() else []
+    return h
+
+
+def test_hooks_run_on_vpn_up_and_down_with_environment(env, hooks):
+    hooks.add('up', '20-second')
+    hooks.add('up', '10-first')
+    hooks.add('down', '10-first')
+    h = handler(env)
+    env.set_fwd(FWD_VPN)
+    h.check_forwarders()
+    assert hooks.lines() == [
+        'up 10-first 10.144.53.53 10.144.53.54 | 172.16.23.10 172.16.23.254',
+        'up 20-second 10.144.53.53 10.144.53.54 | 172.16.23.10 172.16.23.254',
+    ]
+    env.set_fwd(FWD_LOCAL)
+    h.check_forwarders()
+    assert hooks.lines()[2:] == ['down 10-first  | 172.16.23.10 172.16.23.254']
+
+
+def test_hooks_do_not_run_again_for_unchanged_vpn_nameserver(env, hooks):
+    hooks.add('up', '10-first')
+    h = handler(env)
+    env.set_fwd(FWD_VPN)
+    h.check_forwarders()
+    env.set_fwd(FWD_VPN + '### rewritten\n')
+    h.check_forwarders()
+    assert len(hooks.lines()) == 1
+    env.set_fwd(FWD_LOCAL + 'nameserver 10.144.53.53\n')       # other VPN nameserver set
+    h.check_forwarders()
+    assert len(hooks.lines()) == 2
+
+
+def test_hooks_run_at_startup_with_vpn_up_and_after_stale_reset(env, hooks):
+    hooks.add('up', '10-first')
+    hooks.add('down', '10-first')
+    vdh.update_vpn_ns(True, ips('10.144.53.53', '10.144.53.54'))
+    env.set_fwd(FWD_VPN)
+    vdh.startup()                                    # helper restarted, VPN is up
+    assert [l.split()[0] for l in hooks.lines()] == ['up']
+    env.set_fwd(FWD_LOCAL)
+    vdh.startup()                                    # crash, VPN is gone: stale config
+    assert [l.split()[0] for l in hooks.lines()] == ['up', 'down']
+    vdh.startup()                                    # nothing left to do
+    assert len(hooks.lines()) == 2
+
+
+def test_hooks_skip_unsafe_and_unwanted_files(env, hooks):
+    hooks.add('up', '10-ok')
+    hooks.add('up', '11-not-executable', mode = 0o644)
+    hooks.add('up', '12-group-writable', mode = 0o775)
+    hooks.add('up', '13-world-writable', mode = 0o757)
+    hooks.add('up', '.14-hidden')
+    hooks.add('up', '15-backup~')
+    hooks.add('up', '16-old.rpmsave')
+    (hooks.dir / 'up.d' / '17-directory').mkdir()
+    vdh.run_hooks('up', ips('10.1.1.1'), ips('172.16.23.10'))
+    assert [l.split()[1] for l in hooks.lines()] == ['10-ok']
+
+
+def test_failing_and_hanging_hooks_do_not_stop_the_others(env, hooks, monkeypatch):
+    monkeypatch.setattr(vdh.gpar, 'hooktimeout', 1)
+    hooks.add('up', '10-fails', 'exit 3')
+    hooks.add('up', '20-hangs', 'sleep 30')
+    hooks.add('up', '30-ok')
+    vdh.run_hooks('up', ips('10.1.1.1'), ips('172.16.23.10'))
+    assert [l.split()[1] for l in hooks.lines()] == ['30-ok']
+
+
+def test_missing_hook_dir_is_fine(env, monkeypatch, tmp_path):
+    monkeypatch.setattr(vdh.gpar, 'hookdir', str(tmp_path / 'nonexistent'))
+    vdh.run_hooks('up', ips('10.1.1.1'), set())
+
+
+def test_example_hook_adds_and_removes_routes(tmp_path):
+    """Run examples/10-local-routes with a fake ip command"""
+    import subprocess
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    calls = tmp_path / 'ip.log'
+    fake = bindir / 'ip'
+    fake.write_text('#!/bin/sh\n'
+                    'if [ "$1 $2 $3" = "-4 route show" ]; then echo "default via 192.0.2.1 dev eth0"; exit 0; fi\n'
+                    'echo "$@" >> %s\n' % calls)
+    fake.chmod(0o755)
+    script = os.path.join(os.path.dirname(__file__), '..', 'examples', '10-local-routes')
+
+    def run(state):
+        env = dict(os.environ, PATH='%s:%s' % (bindir, os.environ['PATH']), VPN_STATE=state)
+        return subprocess.call([script], env=env)
+
+    assert run('up') == 0
+    assert calls.read_text().splitlines() == [
+        'route replace 10.9.0.0/24 via 192.0.2.1',
+        'route replace 10.12.12.0/22 via 192.0.2.1',
+    ]
+    calls.unlink()
+    assert run('down') == 0
+    assert calls.read_text().splitlines() == [
+        'route del 10.9.0.0/24 via 192.0.2.1',
+        'route del 10.12.12.0/22 via 192.0.2.1',
+    ]

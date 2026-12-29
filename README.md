@@ -115,4 +115,58 @@ touched. Other lines, including further `server=/domain/ip` lines, stay as is.
 The config file is replaced atomically, the previous version is kept as
 `vpndnshelper.conf~`.
 
+Hooks
+-----
+`vpndnshelper` notices, when the VPN comes up or goes down. This is the right
+moment for other local adjustments, so it runs the executables in
+`/etc/vpndnshelper.d/up.d/` and `/etc/vpndnshelper.d/down.d/` (set `HOOKDIR` to
+use another directory), sorted by name, like `run-parts`. The environment holds:
+
+```
+VPN_STATE=up|down
+VPN_NAMESERVER=10.0.0.1 10.0.0.2    # the VPN nameserver, empty for down
+LOCAL_NAMESERVER=192.168.1.1        # the local nameserver
+```
+
+- The `up` hooks run when VPN nameserver show up (and again, if they change),
+  after dnsmasq was reconfigured. The `down` hooks run when they disappear.
+- On startup, the `up` hooks run, if the VPN is already up, and the `down`
+  hooks run, if a stale config was reset (see above). Hooks must be idempotent.
+- The VPN client installs its routes after it called its up script, which
+  triggers us. So a hook can add routes, but can't test the tunnel.
+- A hook must be owned by the user running `vpndnshelper` (root) and must not
+  be writable by others, otherwise it is skipped. Hidden files and backups
+  (`~`, `.rpmsave`, ...) are ignored.
+- A hook has 30 seconds. Then its process group is killed. Errors are logged,
+  and never fatal. Don't leave background processes behind.
+
+See `examples/10-local-routes` in the documentation directory.
+
+Split-tunnel VPN next to a LAN: checklist
+-----------------------------------------
+Besides DNS, a split-tunnel VPN affects the host in more ways:
+
+1. **Routes.** A pushed route like `10.0.0.0/8` hides local networks inside of
+   it, and the replies to them are sent into the tunnel. Check each local
+   network with `ip route get ADDRESS` while the VPN is up. Fix: more specific
+   routes via the local gateway. OpenVPN does this in the client profile with
+   `route NETWORK NETMASK net_gateway`, anything else with a hook (see above).
+2. **Firewall.** The tunnel interface lands in the default zone of `firewalld`
+   with all its services open to the VPN's network. Put it into a zone, that
+   drops incoming connections: `firewall-cmd --permanent --zone=drop
+   --add-interface=tun0`, and the same without `--permanent`. Replies to our
+   own connections still pass.
+3. **Search domains.** `netconfig` ranks the settings of a VPN above all others,
+   `NETCONFIG_DNS_STATIC_SEARCHLIST` cannot change that. A short name is then
+   tried with the VPN domains first: the VPN's DNS sees your local host names,
+   and a name that exists on both sides resolves to the wrong host. For
+   OpenVPN, prepend the local domain in `/etc/openvpn/client.up`, where the
+   search list is passed to `netconfig`:
+   `echo "DNSSEARCH='LOCALDOMAIN ${dns_domain[*]}'"`
+4. **Second local nameserver.** Add another `server=` line below the local
+   server, so that resolving works, while one of them is down.
+5. **Verify** after the next VPN start: `ip route get ADDRESS` for the local
+   networks, `grep ^search /etc/resolv.conf`, and
+   `firewall-cmd --get-zone-of-interface=tun0`.
+
 Run the tests with `python3 -m pytest tests`.

@@ -1,0 +1,42 @@
+#!/bin/sh
+# Example hook: keep local networks out of the routes pushed by the VPN.
+#
+# A corporate VPN often pushes a large route like 10.0.0.0/8, that hides local
+# networks inside of it. A more specific route via the local gateway wins.
+#
+# Install (as root):
+#   install -m 0755 10-local-routes /etc/vpndnshelper.d/up.d/10-local-routes
+#   ln -s ../up.d/10-local-routes /etc/vpndnshelper.d/down.d/10-local-routes
+# Adjust LOCAL_NETS (and GATEWAY, if the VPN redirects the default route).
+#
+# vpndnshelper sets VPN_STATE to "up" or "down". Note: the hook runs, when the
+# VPN nameserver show up, which can be before the VPN client installed its
+# routes. That's fine for adding more specific routes, but don't test the tunnel.
+#
+# With OpenVPN, the client profile can do the same without a hook:
+#   route 10.9.0.0 255.255.255.0 net_gateway
+
+# local networks, that must not use the VPN
+LOCAL_NETS="10.9.0.0/24 10.12.12.0/22"
+# empty: use the default gateway of the main routing table
+GATEWAY=""
+
+[ -n "$GATEWAY" ] || GATEWAY=$(ip -4 route show default | awk '{ print $3; exit }')
+if [ -z "$GATEWAY" ]; then
+    echo "no default gateway found" >&2
+    exit 1
+fi
+
+case "$VPN_STATE" in
+up)
+    for net in $LOCAL_NETS; do
+        ip route replace "$net" via "$GATEWAY"
+    done
+    ;;
+down)
+    for net in $LOCAL_NETS; do
+        ip route del "$net" via "$GATEWAY" 2>/dev/null
+    done
+    ;;
+esac
+exit 0
