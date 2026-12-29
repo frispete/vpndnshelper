@@ -66,11 +66,13 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(vdh.subprocess, 'call', lambda cmd: e.restarts.append(cmd) or 0)
     e.text = lambda: e.conf.read_text()
 
+    e.tick = [1000000000]
+
     def set_fwd(txt):
         e.fwd.write_text(txt)
-        # make sure the mtime really differs
-        st = e.fwd.stat()
-        os.utime(e.fwd, (st.st_atime, st.st_mtime + 1))
+        # deterministic mtime, whatever the resolution of the file system is
+        e.tick[0] += 10
+        os.utime(e.fwd, (e.tick[0], e.tick[0]))
     e.set_fwd = set_fwd
     return e
 
@@ -369,3 +371,15 @@ def test_example_hook_adds_and_removes_routes(tmp_path):
         'route del 10.9.0.0/24 via 192.0.2.1',
         'route del 10.12.12.0/22 via 192.0.2.1',
     ]
+
+
+def test_change_in_the_same_clock_tick_is_detected(env):
+    """Same mtime, but different size: must not be taken as unchanged"""
+    h = handler(env)
+    env.set_fwd(FWD_VPN)
+    h.check_forwarders()
+    assert h.vpn is True
+    env.fwd.write_text(FWD_LOCAL)
+    os.utime(env.fwd, (env.tick[0], env.tick[0]))      # same mtime as before
+    h.check_forwarders()
+    assert h.vpn is False

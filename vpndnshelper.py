@@ -140,6 +140,15 @@ def ts2time(ts):
     return time.asctime(time.localtime(ts))
 
 
+def file_sig(fname):
+    """Return a signature of a file to detect changes
+
+    The mtime alone is too coarse: two writes in the same clock tick look the
+    same, and a file replaced by rename keeps its name. Inode and size help."""
+    st = os.stat(fname)
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
 def get_ns(fname):
     """Fetch nameserver entries from a file, e.g. /etc/resolv.conf"""
     log.debug('fetch nameserver from {}'.format(fname))
@@ -382,14 +391,14 @@ class ForwardHandler(pyinotify.ProcessEvent):
     """Process specific pyinotify events, kick vpn ns updates, and restart dnsmasq"""
     def my_init(self, par):
         self.forwarders = par.forwarders
-        self.forwarders_ts = getattr(par, 'forwarders_ts', None) or os.path.getmtime(self.forwarders)
-        log.debug('forwarders ts: {}'.format(ts2time(self.forwarders_ts)))
+        self.forwarders_sig = getattr(par, 'forwarders_sig', None) or file_sig(self.forwarders)
+        log.debug('forwarders ts: {}'.format(ts2time(self.forwarders_sig[2] / 1e9)))
         self.local_server = par.local_server
         self.vpn_ns = set(par.vpn_ns)
         self.vpn = bool(self.vpn_ns)
 
     def check_forwarders(self):
-        if self.forwarders_ts != os.path.getmtime(self.forwarders):
+        if self.forwarders_sig != file_sig(self.forwarders):
             # everything beyond the local nameserver belongs to the VPN
             ns = get_ns(self.forwarders) - self.local_server
             if ns:
@@ -405,8 +414,8 @@ class ForwardHandler(pyinotify.ProcessEvent):
                 self.vpn_ns = set()
                 self.vpn = False
                 run_hooks('down', set(), self.local_server)
-            self.forwarders_ts = os.path.getmtime(self.forwarders)
-            log.debug('forwarders ts: {}'.format(ts2time(self.forwarders_ts)))
+            self.forwarders_sig = file_sig(self.forwarders)
+            log.debug('forwarders ts: {}'.format(ts2time(self.forwarders_sig[2] / 1e9)))
 
     def process_event(self, event):
         if event.pathname == self.forwarders:
@@ -428,7 +437,7 @@ def run():
     """Watch /run for close events"""
     log.info('started with pid {pid} in {appdir}'.format(**gpar.__dict__))
     # remember the state of the forwarders first, changes during startup are caught below
-    gpar.forwarders_ts = os.path.getmtime(gpar.forwarders)
+    gpar.forwarders_sig = file_sig(gpar.forwarders)
     # the VPN state is derived from the dnsmasq config and the forwarders,
     # a stale config left behind by a crash is reset here
     gpar.vpn_ns, gpar.local_server = startup()
